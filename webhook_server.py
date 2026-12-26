@@ -11,12 +11,14 @@ Telegram webhook server - lightweight, no LLM, no Muse tokens while idle.
   (TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET_TOKEN, ALLOWED_USER_IDS)
 - Verify Telegram's X-Telegram-Bot-Api-Secret-Token header if WEBHOOK_SECRET_TOKEN is set
 """
-import json, os, time, urllib.request, urllib.error
+import hashlib, json, os, threading, time, urllib.parse, urllib.request, urllib.error
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 INBOX = os.path.join(BASE, "inbox.jsonl")
 OUTBOX = os.path.join(BASE, "outbox.jsonl")
+SMS_RELAY_FILE = os.path.join(BASE, "sms_relay.jsonl")
 
 def load_env():
     env = {}
@@ -39,6 +41,14 @@ SECRET = ENV.get("WEBHOOK_SECRET_TOKEN", "")
 # auth header. The path itself is the secret, so it must be long/random.
 # Polling, Bale, /inbox (secret) and /outbox are unchanged.
 OBSCURE_PATH = ENV.get("OBSCURE_PATH", "")
+# SMS relay (sister phone -> this server over normal internet, no Tailscale):
+# isolated additive routes, set in host Settings only, never in code.
+# POST /sms-relay-<SMS_RELAY_PATH> queues one SMS; Muse pulls
+# GET /sms-relay-queue-<SMS_RELAY_PATH> and forwards to Hamraah accounting.
+# Unset = relay disabled. Listener inbox/outbox/polling are unchanged.
+SMS_RELAY_PATH = ENV.get("SMS_RELAY_PATH", "")
+SMS_RELAY_MAX_BYTES = 65536
+_sms_relay_lock = threading.Lock()
 ALLOWED = set(x.strip() for x in ENV.get("ALLOWED_USER_IDS", "72551872").split(",") if x.strip())
 BALE_TOKEN = ENV.get("BALE_BOT_TOKEN", "")
 BALE_ALLOWED = set(x.strip() for x in ENV.get("BALE_ALLOWED_USER_IDS", "63920689").split(",") if x.strip())
@@ -284,6 +294,62 @@ def flush_outbox():
         else:
             send_message(item["chat_id"], item["text"])
 
+def _sms_relay_items():
+    items = []
+    if os.path.exists(SMS_RELAY_FILE):
+        for line in open(SMS_RELAY_FILE, encoding="utf-8"):
+            if line.strip():
+                try:
+                    items.append(json.loads(line))
+                except Exception:
+                    pass
+    return items
+
+def _sms_relay_store(payload):
+    """Validate + queue one SMS. Returns (http_code, response_dict).
+    Never logs the SMS body."""
+    if not isinstance(payload, dict):
+        return 400, {"ok": False, "error": "json object required"}
+    profile = payload.get("profile")
+    if profile not in (None, "", "sister"):
+        return 400, {"ok": False, "error": "profile must be sister"}
+    raw_text = payload.get("raw_text") or payload.get("body") or payload.get("message") or ""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return 400, {"ok": False, "error": "empty sms text"}
+    def _s(key):
+        v = payload.get(key)
+        return v if isinstance(v, str) else ("" if v is None else str(v))
+    device, sender, message_id = _s("device"), _s("sender"), _s("message_id")
+    dedupe_key = hashlib.sha256(
+        "|".join([device, message_id, sender, raw_text]).encode("utf-8")).hexdigest()
+    item = {
+        "dedupe_key": dedupe_key,
+        "device": device,
+        "profile": "sister",
+        "sender": sender,
+        "message": _s("message") or raw_text,
+        "body": _s("body") or raw_text,
+        "raw_text": raw_text,
+        "message_id": message_id,
+        "sms_code": _s("sms_code"),
+        "bank_id": _s("bank_id"),
+        "test": bool(payload.get("test")),
+        "sms_at": _s("sms_at"),
+        "phone_received_at": _s("received_at"),
+        "received_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with _sms_relay_lock:
+        existing = _sms_relay_items()
+        if any(i.get("dedupe_key") == dedupe_key for i in existing):
+            return 200, {"ok": True, "stored": False, "duplicate": True,
+                         "id": dedupe_key[:16], "count": len(existing)}
+        with open(SMS_RELAY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return 202, {"ok": True, "stored": True, "duplicate": False,
+                     "id": dedupe_key[:16], "count": len(existing) + 1}
+
 def _muse_authorized(handler):
     # Muse reads/sends via the same secret the user set as WEBHOOK_SECRET_TOKEN.
     # No token is in this file; it comes only from the host environment.
@@ -292,7 +358,37 @@ def _muse_authorized(handler):
     return handler.headers.get("X-Muse-Secret") == SECRET
 
 class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers(); self.wfile.write(data)
     def do_GET(self):
+        if SMS_RELAY_PATH:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == f"/sms-relay-queue-{SMS_RELAY_PATH}":
+                try:
+                    since = (urllib.parse.parse_qs(parsed.query).get("since") or [""])[0]
+                    with _sms_relay_lock:
+                        items = _sms_relay_items()
+                    if since:
+                        items = [i for i in items if str(i.get("received_at", "")) > since]
+                    self._send_json(200, {"ok": True, "count": len(items), "items": items})
+                except Exception:
+                    self._send_json(500, {"ok": False, "error": "relay read failed"})
+                return
+            if parsed.path == f"/sms-relay-status-{SMS_RELAY_PATH}":
+                try:
+                    with _sms_relay_lock:
+                        items = _sms_relay_items()
+                    self._send_json(200, {"ok": True, "count": len(items),
+                        "last_at": items[-1].get("received_at") if items else None})
+                except Exception:
+                    self._send_json(500, {"ok": False, "error": "relay read failed"})
+                return
+        if urllib.parse.urlparse(self.path).path.startswith("/sms-relay"):
+            self._send_json(404, {"ok": False, "error": "not found"}); return
         if self.path == "/health":
             self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
         if self.path == "/miniapp":
@@ -350,7 +446,28 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(data); return
         self.send_response(501); self.end_headers(); return
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except Exception:
+            length = 0
+        if SMS_RELAY_PATH and urllib.parse.urlparse(self.path).path == f"/sms-relay-{SMS_RELAY_PATH}":
+            if length <= 0 or length > SMS_RELAY_MAX_BYTES:
+                self._send_json(413 if length > SMS_RELAY_MAX_BYTES else 400,
+                                {"ok": False, "error": "bad body size"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(length))
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "invalid json"})
+                return
+            try:
+                code, resp = _sms_relay_store(payload)
+            except Exception:
+                code, resp = 500, {"ok": False, "error": "relay store failed"}
+            self._send_json(code, resp)
+            return
+        if urllib.parse.urlparse(self.path).path.startswith("/sms-relay"):
+            self._send_json(404, {"ok": False, "error": "not found"}); return
         body = self.rfile.read(length)
         # Obscure-path outbox: same OBSCURE_PATH as the inbox route, no secret
         # header. Anyone with the full obscure URL could send as the bot, so
