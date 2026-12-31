@@ -260,15 +260,27 @@ def send_keyboard(chat_id, rows=None, text=None):
     send_message(chat_id, text or KEYBOARD_TEXT, reply_markup=markup)
     return True
 
-def send_message_bale(chat_id, text):
+def _bale_call(method, params=None):
     if not BALE_TOKEN:
-        return
-    for i in range(0, len(text), 4000):
-        data = json.dumps({"chat_id": chat_id, "text": text[i:i+4000]}).encode()
-        req = urllib.request.Request(f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMessage",
-            data=data, headers={"Content-Type": "application/json"})
+        print("bale: BALE_BOT_TOKEN not set", flush=True)
+        return {"ok": False, "description": "no token"}
+    data = json.dumps(params or {}).encode()
+    req = urllib.request.Request(f"https://tapi.bale.ai/bot{BALE_TOKEN}/{method}",
+        data=data, headers={"Content-Type": "application/json"})
+    try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            resp.read()
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:500]
+        print(f"bale {method} error: HTTP {e.code} {body}", flush=True)
+        return {"ok": False, "error_code": e.code, "description": body}
+    except Exception as e:
+        print(f"bale {method} error: {e}", flush=True)
+        return {"ok": False, "description": str(e)}
+
+def send_message_bale(chat_id, text):
+    for i in range(0, len(text), 4000):
+        _bale_call("sendMessage", {"chat_id": chat_id, "text": text[i:i+4000]})
 
 def flush_outbox():
     if not os.path.exists(OUTBOX):
@@ -367,7 +379,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if SMS_RELAY_PATH:
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path == f"/sms-relay-queue-{SMS_RELAY_PATH}":
+            if parsed.path == f"/sms-relay-queue-{SMS_RELAY_PATH}" or (
+                    parsed.path == "/sms-relay-queue" and _muse_authorized(self)):
                 try:
                     since = (urllib.parse.parse_qs(parsed.query).get("since") or [""])[0]
                     with _sms_relay_lock:
@@ -378,7 +391,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     self._send_json(500, {"ok": False, "error": "relay read failed"})
                 return
-            if parsed.path == f"/sms-relay-status-{SMS_RELAY_PATH}":
+            if parsed.path == f"/sms-relay-status-{SMS_RELAY_PATH}" or (
+                    parsed.path == "/sms-relay-status" and _muse_authorized(self)):
                 try:
                     with _sms_relay_lock:
                         items = _sms_relay_items()
@@ -557,6 +571,13 @@ def _poll_loop():
 
 def _bale_poll_loop():
     # Bale polling, same pattern as Telegram: every 2 seconds, whitelisted only.
+    # A stale webhook (e.g. left by the old bale-forwarder app) makes
+    # getUpdates fail forever, so clear it once at startup.
+    info = _bale_call("getWebhookInfo")
+    print("bale webhook info ok:", info.get("ok"),
+          "url set:", bool((info.get("result") or {}).get("url")), flush=True)
+    if (info.get("result") or {}).get("url"):
+        print("bale deleteWebhook:", _bale_call("deleteWebhook").get("ok"), flush=True)
     offset = 0
     while True:
         try:
