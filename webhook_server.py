@@ -11,7 +11,7 @@ Telegram webhook server - lightweight, no LLM, no Muse tokens while idle.
   (TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET_TOKEN, ALLOWED_USER_IDS)
 - Verify Telegram's X-Telegram-Bot-Api-Secret-Token header if WEBHOOK_SECRET_TOKEN is set
 """
-import hashlib, json, os, threading, time, urllib.parse, urllib.request, urllib.error
+import base64, hashlib, json, os, threading, time, urllib.parse, urllib.request, urllib.error, uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -156,8 +156,8 @@ def _outbox_accept(item):
     """Accept an outbox item: it needs a chat_id and something to send
     (text, a keyboard, or a widget/keyboard/miniapp kind)."""
     return bool(item.get("chat_id")) and bool(
-        item.get("text") or item.get("keyboard")
-        or item.get("kind") in ("widget", "keyboard", "miniapp"))
+        item.get("text") or item.get("keyboard") or item.get("photo_base64")
+        or item.get("kind") in ("widget", "keyboard", "miniapp", "photo"))
 
 def _tg_call(method, params):
     if not TOKEN:
@@ -282,6 +282,54 @@ def send_message_bale(chat_id, text):
     for i in range(0, len(text), 4000):
         _bale_call("sendMessage", {"chat_id": chat_id, "text": text[i:i+4000]})
 
+def _send_photo_multipart(url, chat_id, photo_bytes, caption=None):
+    boundary = "----muse" + uuid.uuid4().hex
+    parts = []
+    def field(name, value):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    field("chat_id", str(chat_id))
+    if caption:
+        field("caption", caption[:1024])
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"news.png\"\r\nContent-Type: image/png\r\n\r\n".encode())
+    parts.append(photo_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    req = urllib.request.Request(url, data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:500]
+        print(f"photo error: HTTP {e.code} {body}", flush=True)
+        return {"ok": False, "description": body}
+    except Exception as e:
+        print("photo error:", e, flush=True)
+        return {"ok": False, "description": str(e)}
+
+def send_photo_bale(chat_id, photo_base64, caption=None):
+    if not BALE_TOKEN:
+        print("bale photo: token not set", flush=True)
+        return {"ok": False}
+    try:
+        photo_bytes = base64.b64decode(photo_base64)
+    except Exception as e:
+        print("bale photo decode error:", e, flush=True)
+        return {"ok": False}
+    result = _send_photo_multipart(
+        f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendPhoto", chat_id, photo_bytes, caption)
+    print("bale photo ok:", result.get("ok"), flush=True)
+    return result
+
+def send_photo_telegram(chat_id, photo_base64, caption=None):
+    if not TOKEN:
+        return {"ok": False}
+    try:
+        photo_bytes = base64.b64decode(photo_base64)
+    except Exception:
+        return {"ok": False}
+    return _send_photo_multipart(
+        f"https://api.telegram.org/bot{TOKEN}/sendPhoto", chat_id, photo_bytes, caption)
+
 def flush_outbox():
     if not os.path.exists(OUTBOX):
         return
@@ -291,7 +339,12 @@ def flush_outbox():
     open(OUTBOX, "w").close()
     for line in lines:
         item = json.loads(line)
-        if item.get("platform") == "bale":
+        if item.get("photo_base64"):
+            if item.get("platform") == "bale":
+                send_photo_bale(item["chat_id"], item["photo_base64"], item.get("caption"))
+            else:
+                send_photo_telegram(item["chat_id"], item["photo_base64"], item.get("caption"))
+        elif item.get("platform") == "bale":
             send_message_bale(item["chat_id"], item["text"])
         elif item.get("kind") == "widget":
             send_widget(item["chat_id"])
